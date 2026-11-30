@@ -368,7 +368,11 @@ function sharpness(gray, quad) {
 
 /* ---------------- detection ---------------- */
 
-function detect(image, roi, hi, debug) {
+/**
+ * still: photo taken with the phone's camera app or imported. Uses the blue channel and the strict sleeve
+ * rule below. Not for the live video: slower (+50 %), and it overflows on the neighbours in a binder.
+ */
+function detect(image, roi, hi, debug, still) {
   const src = cv.matFromImageData(image)
   const gray = new cv.Mat()
   const edges = new cv.Mat()
@@ -397,6 +401,23 @@ function detect(image, roi, hi, debug) {
     }
     cv.Canny(gray, edges, 30, 100)
     lineQuads(edges, W, H, cands)
+    // yellow borders on a light background: yellow and white look the same in grey (only the printed inner
+    // frame showed, the card was cut), but yellow is nearly black in the blue channel
+    const blue = still ? new cv.Mat(H, W, cv.CV_8UC1) : null
+    if (blue) try {
+      const px = image.data
+      const bd = blue.data
+      for (let i = 0, j = 2; i < bd.length; i++, j += 4) bd[i] = px[j]
+      cv.GaussianBlur(blue, blue, new cv.Size(5, 5), 0)
+      cv.Canny(blue, edges, 35, 110)
+      const lined = edges.clone()
+      cv.dilate(edges, edges, k3)
+      contourQuads(edges, frame, cands)
+      lineQuads(lined, W, H, cands)
+      lined.delete()
+    } finally {
+      blue.delete()
+    }
 
     // keep rectangles centred in the aiming frame and big enough
     const minArea = r.w * r.h * 0.12
@@ -416,7 +437,7 @@ function detect(image, roi, hi, debug) {
     let best = null
     const valid = []
     const dbg = debug ? { total: cands.length, inRoi: inRoi.length, scored: [] } : null
-    for (const c of uniq.slice(0, 10)) {
+    for (const c of uniq.slice(0, still ? 14 : 10)) {
       const v = cardScore(hiSrc || src, hiSrc ? c.quad.map((p) => [p[0] * k, p[1] * k]) : c.quad)
       if (dbg) dbg.scored.push({ quad: c.quad.map((p) => p.map(Math.round)), lines: !!c.lines, area: Math.round(c.area), score: +v.score.toFixed(2), u: +v.uniform.toFixed(2), line: +v.frameLine.toFixed(2), top: +v.top.toFixed(3), bot: +v.bottom.toFixed(3), sd: Math.round(v.sd), col: v.colourOk })
       if (v.score < MIN_SCORE - 0.1) continue
@@ -425,10 +446,20 @@ function detect(image, roi, hi, debug) {
       const rank = v.score + (c.area / (r.w * r.h)) * 0.3
       if (!best || rank > best.rank) best = { ...c, ...v, rank }
     }
-    // card in a sleeve / binder pocket: two nested card-shaped outlines → the inner one is the card
+    // card in a sleeve / binder pocket: two nested card-shaped outlines → the inner one is the card, but only
+    // (photos) when it looks at least as much like a card: the frame printed inside every card (yellow border, full
+    // art…) is also a card-shaped rectangle, and choosing it cut the card. A little too big is harmless (the
+    // recognition also tries tighter crops), too small is not. Measured with scripts/detect-bench.js.
     if (best) {
       const inner = valid
-        .filter((c) => c !== best && c.area < best.area * 0.97 && c.area > best.area * 0.6 && c.quad.every((p) => insideQuad(p, best.quad)))
+        .filter(
+          (c) =>
+            c !== best &&
+            c.area < best.area * 0.97 &&
+            c.area > best.area * 0.6 &&
+            (!still || c.score >= best.score + (c.area > best.area * 0.85 ? 0 : 0.03)) &&
+            c.quad.every((p) => insideQuad(p, best.quad)),
+        )
         .sort((a, b) => b.area - a.area)[0]
       if (inner) best = { ...inner, rank: best.rank }
     }
@@ -506,7 +537,7 @@ self.onmessage = async (e) => {
   try {
     await init()
     if (type === 'init') return self.postMessage({ id, type, ok: true })
-    if (type === 'detect') return self.postMessage({ id, type, result: detect(e.data.image, e.data.roi, e.data.hi, e.data.debug) })
+    if (type === 'detect') return self.postMessage({ id, type, result: detect(e.data.image, e.data.roi, e.data.hi, e.data.debug, e.data.still) })
     if (type === 'score') return self.postMessage({ id, type, result: score(e.data.image, e.data.quad) })
     if (type === 'warp') {
       const { image, detail } = warp(e.data.image, e.data.quad, e.data.detail)
